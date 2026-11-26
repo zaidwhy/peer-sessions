@@ -136,6 +136,8 @@ export function relay(store: Store, clock: () => number = Date.now) {
 
   return createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://relay')
+    // One line per request, key masked: enough to see whether a client reached us and what it asked.
+    res.on('finish', () => console.log(`${new Date().toISOString()} ${req.method} ${url.pathname.replace(/^\/r\/[^/]+/, '/r/<key>')} ${res.statusCode} ua=${String(req.headers['user-agent'] ?? '').slice(0, 40)}`))
     if (url.pathname === '/health') return send(res, 200, { ok: true, rooms: rooms.size })
     const match = /^\/r\/([A-Za-z0-9_-]+)\/mcp$/.exec(url.pathname)
     if (!match || match[1]!.length < MIN_KEY) return send(res, 404, { error: 'not found' })

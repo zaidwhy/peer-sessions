@@ -1,5 +1,7 @@
 # relay
 
+**Status: experimental.** Proven: Claude Code sessions in one room splitting work through the relay, and the browser worker running tasks in fresh `claude --chrome` sessions. Not proven: a claude.ai chat joining a room. Adding a custom connector needs a plan or admin permission (a Team seat without it cannot), and that path was never run. If you only want a chat to hand browser work to Chrome, Claude Cowork (the Chrome side panel) does that natively and needs none of this.
+
 The plugin coordinates sessions that share one machine's `~/.claude`. A claude.ai chat, Claude Code on the web and a terminal session share nothing, so they need a meeting place that all of them can reach over HTTPS. The relay is that place: a small MCP server holding one **room** per secret URL.
 
 ```
@@ -68,4 +70,4 @@ Anyone holding the room URL can queue work your browser will do. Keep the key pr
 - State is one JSON file per room, written through a temp file and renamed, so a crash never leaves half a room.
 - A session's identity is the `Mcp-Session-Id` header the server issues at `initialize`. A client that reconnects gets a new identity and joins again.
 - **Verified:** the protocol round trip, the board, messages, claims, expiry, restart survival and the input caps, in `relay/roundtrip.ts`, and a `curl` round trip against the running server.
-- **Not verified:** a real claude.ai connector or Claude Code on the web talking to a deployed copy. Whether claude.ai accepts an authless connector URL with the key in the path, and whether Claude Code on the web's sandbox can reach your host, should be checked on first connect. Nothing here is deployed.
+- **Not verified:** a real claude.ai connector (blocked by org permission when tried) or Claude Code on the web talking to a deployed copy. Whether claude.ai accepts an authless connector URL with the key in the path, and whether Claude Code on the web's sandbox can reach your host, should be checked on first connect. Nothing here is deployed.
