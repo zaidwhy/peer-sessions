@@ -42,6 +42,17 @@ export const MAX_NOTE_HOURS = 7 * 24
 // git) sees it until `until`, whether or not its author is still live.
 export type Note = { id: string; text: string; at: number; until: number; scope: string }
 
+// A unit of shared work. It lives in its author's file; whoever takes it records that in their own.
+export type Task = { id: string; goal: string; text: string; at: number; until: number; scope: string }
+export type TaskTake = { task: string; at: number }
+export type TaskDone = { task: string; at: number; result: string }
+export const TASK_TTL_MS = 7 * 24 * 60 * 60_000
+export const MAX_TASKS = 30
+export const MAX_TASK_TEXT = 300
+export const MAX_GOAL_CHARS = 80
+export const MAX_RESULT_CHARS = 400
+export const MAX_TASKS_PER_ADD = 10
+
 export type SessionRecord = {
   shape: number
   id: string
@@ -61,6 +72,11 @@ export type SessionRecord = {
   isTaskHidden?: boolean
   // Notes pinned for a repository; they live in this file, so they outlast the session.
   notes?: Note[]
+  // The shared task board: tasks this session created, tasks it took, tasks it finished.
+  // Each session writes only its own file, so a task's owner is computed by reading all of them.
+  tasks?: Task[]
+  takes?: TaskTake[]
+  finished?: TaskDone[]
   ended?: boolean
 }
 
@@ -458,3 +474,95 @@ export const statusText = (peers: readonly SessionRecord[], ownRepo: string | nu
   const inCheckout = sameCheckout(peers, ownRepo).length
   return `peers: ${peers.length} live${inCheckout ? `, ${inCheckout} in this checkout` : ''}`
 }
+
+// ---- The shared task board -------------------------------------------------
+
+export type BoardEntry = {
+  task: Task
+  author: SessionRecord
+  state: 'open' | 'taken' | 'done'
+  holder: SessionRecord | null
+  result: string | null
+  finishedAt: number | null
+}
+
+// Earliest take wins, ties go to the lower session id, and a take by a session that is
+// neither live nor finished counts for nothing: a crashed session releases its tasks.
+const takeWinner = (records: readonly SessionRecord[], taskId: string, liveIds: ReadonlySet<string>): SessionRecord | null => {
+  let best: { record: SessionRecord; at: number } | null = null
+  for (const record of records) {
+    if (!liveIds.has(record.id) || record.ended) continue
+    const take = (record.takes ?? []).find(t => t.task === taskId)
+    if (!take) continue
+    if (!best || take.at < best.at || (take.at === best.at && record.id < best.record.id)) best = { record, at: take.at }
+  }
+  return best?.record ?? null
+}
+
+export const boardOf = (records: readonly SessionRecord[], scope: string, liveIds: ReadonlySet<string>, now: number): BoardEntry[] =>
+  records
+    .flatMap(author => (author.tasks ?? []).filter(t => t.scope === scope && t.until >= now).map(task => ({ task, author })))
+    .sort((a, b) => a.task.at - b.task.at || (a.task.id < b.task.id ? -1 : 1))
+    .map(({ task, author }): BoardEntry => {
+      const finishers = records
+        .map(r => ({ record: r, done: (r.finished ?? []).find(d => d.task === task.id) }))
+        .filter((x): x is { record: SessionRecord; done: TaskDone } => x.done !== undefined)
+        .sort((a, b) => a.done.at - b.done.at)
+      const first = finishers[0]
+      if (first) return { task, author, state: 'done', holder: first.record, result: first.done.result, finishedAt: first.done.at }
+      const holder = takeWinner(records, task.id, liveIds)
+      return { task, author, state: holder ? 'taken' : 'open', holder, result: null, finishedAt: null }
+    })
+
+export const addTasks = (record: SessionRecord, goal: string, texts: readonly string[], scope: string, now: number, nextId: () => string): SessionRecord => {
+  const added = texts.map(text => ({ id: nextId(), goal, text: text.slice(0, MAX_TASK_TEXT), at: now, until: now + TASK_TTL_MS, scope }))
+  return { ...record, tasks: [...(record.tasks ?? []).filter(t => t.until >= now), ...added].slice(-MAX_TASKS) }
+}
+
+export const takeTask = (record: SessionRecord, taskId: string, now: number): SessionRecord => ({
+  ...record,
+  takes: [...(record.takes ?? []).filter(t => t.task !== taskId), { task: taskId, at: now }].slice(-MAX_TASKS),
+})
+
+export const dropTake = (record: SessionRecord, taskId: string): SessionRecord => ({
+  ...record,
+  takes: (record.takes ?? []).filter(t => t.task !== taskId),
+})
+
+export const finishTask = (record: SessionRecord, taskId: string, result: string, now: number): SessionRecord => ({
+  ...record,
+  finished: [...(record.finished ?? []).filter(d => d.task !== taskId), { task: taskId, at: now, result: result.slice(0, MAX_RESULT_CHARS) }].slice(-MAX_TASKS),
+})
+
+// A task id the model typed, matched by prefix so a shortened id still works.
+export const findEntry = (board: readonly BoardEntry[], typed: string): BoardEntry | 'ambiguous' | null => {
+  const id = typed.trim().toLowerCase()
+  if (id.length < 3) return null
+  const exact = board.find(e => e.task.id === id)
+  if (exact) return exact
+  const matches = board.filter(e => e.task.id.startsWith(id))
+  return matches.length === 1 ? matches[0]! : matches.length > 1 ? 'ambiguous' : null
+}
+
+export const nextOpen = (board: readonly BoardEntry[], goal?: string): BoardEntry | null =>
+  board.find(e => e.state === 'open' && (!goal || e.task.goal.toLowerCase() === goal.toLowerCase())) ?? null
+
+export type NameOf = (record: SessionRecord) => string
+
+const who = (record: SessionRecord | null, ownId: string, nameOf?: NameOf) =>
+  record ? (record.id === ownId ? 'you' : nameOf ? nameOf(record) : record.id.slice(0, 8)) : 'nobody'
+
+export const boardLine = (entry: BoardEntry, ownId: string, now: number, nameOf?: NameOf): string => {
+  const head = `- ${entry.task.id} [${entry.state === 'done' ? 'done' : entry.state === 'taken' ? `taken by ${who(entry.holder, ownId, nameOf)}` : 'open'}] ${entry.task.text}`
+  return entry.state === 'done' && entry.result ? `${head}
+    result (${who(entry.holder, ownId, nameOf)}, ${agoText(entry.finishedAt ?? now, now)}): ${entry.result}` : head
+}
+
+export const boardBlock = (heading: string, board: readonly BoardEntry[], ownId: string, now: number, nameOf?: NameOf): string => {
+  const goals = [...new Set(board.map(e => e.task.goal))]
+  const lines = goals.flatMap(goal => [goal ? `Goal: ${goal}` : 'Tasks', ...board.filter(e => e.task.goal === goal).map(e => boardLine(e, ownId, now, nameOf))])
+  return [`[peer-sessions] ${heading}`, ...lines, BOARD_GUIDANCE].join('\n')
+}
+
+export const BOARD_GUIDANCE =
+  'Take one with the mcp__peer-sessions__task tool (action "take"), claim the files it touches, and finish it with action "done" and a short result; a session that ends without finishing releases what it took.'

@@ -928,3 +928,112 @@ test('durations read naturally', () => {
   expect(durationText(150_000)).toBe('3 min')
   expect(durationText(3 * 3_600_000)).toBe('3 h')
 })
+
+const TASK = 'mcp__peer-sessions__task'
+const board = (tasks: { id: string; text: string }[], now: number) =>
+  tasks.map(t => ({ ...t, goal: 'ship invoices v2', at: now, until: now + 7 * 24 * HOUR, scope: COMMON }))
+
+test('a session adds tasks, a peer sees them on its first prompt, takes one, and the author hears the result', async ($, on) => {
+  const w = world(on)
+  await w.clock.set(10 * 24 * HOUR)
+  const now = w.clock.now()
+  seedOther(w, 'eeeeeeee-live', { intent: 'coordinate the invoices v2 work', tasks: board([{ id: 'tpar1', text: 'write the parser' }, { id: 'tren2', text: 'write the renderer' }], now) })
+  await $.session.start(start)
+
+  const brief = (await $.prompt.submit(typed('help finish invoices v2 where you can'))).context?.join(' ') ?? ''
+  expect(brief).toContain('Shared task board for this repository')
+  expect(brief).toContain('tpar1 [open] write the parser')
+
+  const took = JSON.stringify(await $.tool.call({ tool: TASK, action: 'take' }))
+  expect(took).toContain('You took tpar1')
+  expect(w.ownRecord().takes.map((t: { task: string }) => t.task)).toEqual(['tpar1'])
+
+  const done = JSON.stringify(await $.tool.call({ tool: TASK, action: 'done', id: 'tpar1', result: 'parser in src/parse.py, tests green' }))
+  expect(done).toContain('Recorded tpar1 as done')
+  expect(done).toContain('Told eeeeeeee')
+  const outbox = w.ownRecord().outbox.map((m: { to: string; text: string }) => `${m.to}: ${m.text}`).join(' ')
+  expect(outbox).toContain('eeeeeeee-live: [task board] tpar1 done by aaaaaaaa: parser in src/parse.py, tests green')
+
+  const listed = JSON.stringify(await $.tool.call({ tool: TASK, action: 'list' }))
+  expect(listed).toContain('tpar1 [done] write the parser')
+  expect(listed).toContain('result (you')
+  expect(listed).toContain('tren2 [open] write the renderer')
+})
+
+test('two sessions cannot hold one task: the earlier take wins and the loser is told', async ($, on) => {
+  const w = world(on)
+  await w.clock.set(10 * 24 * HOUR)
+  const now = w.clock.now()
+  seedOther(w, 'eeeeeeee-live', {
+    tasks: board([{ id: 'tpar1', text: 'write the parser' }, { id: 'tren2', text: 'write the renderer' }], now),
+    takes: [{ task: 'tpar1', at: now - 1000 }],
+  })
+  await $.session.start(start)
+  await $.prompt.submit(typed('help finish invoices v2 where you can'))
+
+  const refused = JSON.stringify(await $.tool.call({ tool: TASK, action: 'take', id: 'tpar1' }))
+  expect(refused).toContain('tpar1 is taken by eeeeeeee')
+  expect(w.ownRecord().takes ?? []).toEqual([])
+
+  // The peer stamped tren2 earlier than this session but its file landed later: this session must find out.
+  expect(JSON.stringify(await $.tool.call({ tool: TASK, action: 'take', id: 'tren2' }))).toContain('You took tren2')
+  seedOther(w, 'eeeeeeee-live', {
+    tasks: board([{ id: 'tpar1', text: 'write the parser' }, { id: 'tren2', text: 'write the renderer' }], now),
+    takes: [{ task: 'tpar1', at: now - 1000 }, { task: 'tren2', at: now - 500 }],
+  })
+  await w.clock.advance(61_000)
+  const next = (await $.prompt.submit(typed('keep going on the renderer work please'))).context?.join(' ') ?? ''
+  expect(next).toContain('You lost tren2 to eeeeeeee')
+  expect(w.ownRecord().takes ?? []).toEqual([])
+})
+
+test('a take by a session that ended unfinished is released; a finished task stays done', async ($, on) => {
+  const w = world(on)
+  await w.clock.set(10 * 24 * HOUR)
+  const now = w.clock.now()
+  seedOther(w, 'cccccccc-ended', {
+    ended: true,
+    tasks: board([{ id: 'tpar1', text: 'write the parser' }, { id: 'tren2', text: 'write the renderer' }], now),
+    takes: [{ task: 'tpar1', at: now - HOUR }, { task: 'tren2', at: now - HOUR }],
+    finished: [{ task: 'tren2', at: now - 30 * 60_000, result: 'renderer merged in 4a1f' }],
+  })
+  await $.session.start(start)
+
+  const listed = JSON.stringify(await $.tool.call({ tool: TASK, action: 'list' }))
+  expect(listed).toContain('tpar1 [open] write the parser')
+  expect(listed).toContain('tren2 [done] write the renderer')
+  expect(listed).toContain('renderer merged in 4a1f')
+  expect(JSON.stringify(await $.tool.call({ tool: TASK, action: 'take', id: 'tpar1' }))).toContain('You took tpar1')
+  expect(JSON.stringify(await $.tool.call({ tool: TASK, action: 'done', id: 'tpar1', result: '' }))).toContain('result is empty')
+})
+
+test('tasks from another repository and expired tasks never show; add validates input', async ($, on) => {
+  const w = world(on)
+  await w.clock.set(10 * 24 * HOUR)
+  const now = w.clock.now()
+  seedOther(w, 'cccccccc-ended', {
+    ended: true,
+    tasks: [
+      { id: 'telse1', goal: '', text: 'in another repo', at: now, until: now + HOUR, scope: 'c:/work/other/.git' },
+      { id: 'told2', goal: '', text: 'expired', at: now - 9 * 24 * HOUR, until: now - 2 * 24 * HOUR, scope: COMMON },
+    ],
+  })
+  await $.session.start(start)
+  expect(JSON.stringify(await $.tool.call({ tool: TASK, action: 'list' }))).toContain('The task board is empty')
+  expect(JSON.stringify(await $.tool.call({ tool: TASK, action: 'add', items: ['   '] }))).toContain('Nothing added')
+  const added = JSON.stringify(await $.tool.call({ tool: TASK, action: 'add', goal: 'ship v2', items: ['a', 'b', 'c'] }))
+  expect(added).toContain('Added 3 task(s) under')
+  expect(w.ownRecord().tasks).toHaveLength(3)
+  expect(JSON.stringify(await $.tool.call({ tool: TASK, action: 'take', id: 'zzz' }))).toContain('no task on this board starts with zzz')
+})
+
+test('the person can add, list, take and finish tasks from /peer-sessions', async ($, on) => {
+  const w = world(on)
+  await $.session.start(start)
+  const run = (args: string) => $.command.run({ command: 'peer-sessions', args })
+  expect((await run('task write the migration script')).text).toContain('Added 1 task(s)')
+  const id = w.ownRecord().tasks[0].id
+  expect((await run('tasks')).text).toContain(`${id} [open] write the migration script`)
+  expect((await run('take')).text).toContain(`You took ${id}`)
+  expect((await run(`done ${id} migrated 3 tables`)).text).toContain(`Recorded ${id} as done`)
+})

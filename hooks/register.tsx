@@ -12,12 +12,25 @@ import {
   MAX_MESSAGE_CHARS,
   MAX_NOTE_HOURS,
   MAX_NOTE_TEXT,
+  MAX_GOAL_CHARS,
+  MAX_RESULT_CHARS,
+  MAX_TASK_TEXT,
+  MAX_TASKS_PER_ADD,
   TRAIL_MS,
   MAX_PEERS_READ,
   MAX_RECORD_BYTES,
   addClaims,
   addMessage,
   addNote,
+  addTasks,
+  boardBlock,
+  boardLine,
+  boardOf,
+  dropTake,
+  findEntry,
+  finishTask,
+  nextOpen,
+  takeTask,
   agoText,
   durationText,
   branchConflict,
@@ -51,6 +64,7 @@ import {
   trailBlock,
   trailFor,
   writersOf,
+  type BoardEntry,
   type Message,
   type SessionRecord,
 } from './registry'
@@ -65,6 +79,7 @@ const MESSAGE_TOOL = 'mcp__peer-sessions__message'
 const HISTORY_TOOL = 'mcp__peer-sessions__history'
 const PIN_TOOL = 'mcp__peer-sessions__pin'
 const WAIT_TOOL = 'mcp__peer-sessions__wait_for'
+const TASK_TOOL = 'mcp__peer-sessions__task'
 const WAIT_POLL_MS = 5_000
 // A hook has 10 s of its own time and a $.clock wait counts against it: wait_for
 // checks inline this long, then hands the rest to a watch the session timer runs.
@@ -388,7 +403,8 @@ async function takeInbox($: EngineInterface, isForced: boolean): Promise<string 
   const selfNotices = notices.length ? `[peer-sessions] ${notices.join(' ')}` : null
   notices = []
   const peerMail = await takePeerMail($, isForced)
-  return [selfNotices, peerMail].filter(Boolean).join('\n\n') || null
+  const lost = isForced ? null : await lostTakes($).catch(() => null)
+  return [selfNotices, peerMail, lost].filter(Boolean).join('\n\n') || null
 }
 
 async function takePeerMail($: EngineInterface, isForced: boolean): Promise<string | null> {
@@ -438,7 +454,9 @@ async function briefing($: EngineInterface, text: string): Promise<string | null
         : null
   const inbox = await takeInbox($, true)
   const context = isFirst ? await memoryOfScope($, peers) : await newNotes($)
-  return [intro, context, inbox].filter(Boolean).join('\n\n') || null
+  const tasks = await boardNews($, isFirst).catch(() => null)
+  const lost = await lostTakes($).catch(() => null)
+  return [intro, context, tasks, lost, inbox].filter(Boolean).join('\n\n') || null
 }
 
 const shownNotes = new Set<string>()
@@ -484,6 +502,116 @@ async function pin($: EngineInterface, input: Record<string, unknown>): Promise<
   shownNotes.add(note.id)
   await save($)
   return `Pinned ${note.id} for ${note.scope} for ${hours} h. Every session that opens there sees it, and live ones get it with their next prompt, even after this session ends.`
+}
+
+const shownTasks = new Map<string, string>()
+
+// The board for this repository, read fresh: a take is only as good as the files behind it.
+async function boardNow($: EngineInterface): Promise<BoardEntry[]> {
+  if (!own) return []
+  const now = await $.clock.now()
+  const records = await peerRecords($, TRAIL_MS)
+  const live = new Set((await livePeers($)).map(p => p.id))
+  live.add(own.id)
+  return boardOf([own, ...records], scopeOf(own), live, now)
+}
+
+const signature = (e: BoardEntry) => `${e.state}:${e.holder?.id ?? ''}`
+
+// What changed on the board since this session last heard of it: new tasks, new takers, results.
+async function boardNews($: EngineInterface, isFirst: boolean): Promise<string | null> {
+  if (!own) return null
+  const board = await boardNow($)
+  const now = await $.clock.now()
+  const changed = board.filter(e => shownTasks.get(e.task.id) !== signature(e))
+  for (const e of board) shownTasks.set(e.task.id, signature(e))
+  const ownId = own.id
+  const relevant = isFirst ? board.filter(e => e.state !== 'done') : changed.filter(e => e.holder?.id !== ownId || e.state === 'done')
+  if (!relevant.length) return null
+  return boardBlock(isFirst ? 'Shared task board for this repository:' : 'The task board changed:', relevant, ownId, now)
+}
+
+// A take that another session's earlier stamp beat: the loser stops and says so.
+async function lostTakes($: EngineInterface): Promise<string | null> {
+  if (!own || !(own.takes ?? []).length) return null
+  const mine = new Set((own.takes ?? []).map(t => t.task))
+  const ownId = own.id
+  const lost = (await boardNow($)).filter(e => e.state === 'taken' && e.holder !== null && e.holder.id !== ownId && mine.has(e.task.id))
+  if (!lost.length || !own) return null
+  for (const e of lost) own = dropTake(own, e.task.id)
+  await save($)
+  return `[peer-sessions] You lost ${lost.map(e => `${e.task.id} to ${e.holder?.id.slice(0, 8)}`).join(', ')}: another session took it first. Stop work on it and take another task.`
+}
+
+async function taskTool($: EngineInterface, input: Record<string, unknown>): Promise<string> {
+  if (!(await ensureOwn($)) || !own) return 'peer-sessions: no home directory to keep the registry in.'
+  await refreshCheckout($)
+  if (!own) return 'peer-sessions: the session record was lost.'
+  const action = typeof input.action === 'string' ? input.action.trim().toLowerCase() : 'list'
+  const now = await $.clock.now()
+  const scope = scopeOf(own)
+  const ownId = own.id
+  const typed = typeof input.id === 'string' ? input.id.trim() : ''
+  if (action === 'add') {
+    const raw: unknown[] = Array.isArray(input.items) ? input.items : typeof input.text === 'string' ? [input.text] : []
+    const items = raw.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map(x => x.trim()).slice(0, MAX_TASKS_PER_ADD)
+    if (!items.length) return `Nothing added: items must hold at least one task of up to ${MAX_TASK_TEXT} characters.`
+    const goal = typeof input.goal === 'string' ? input.goal.trim().slice(0, MAX_GOAL_CHARS) : ''
+    own = addTasks(own, goal, items, scope, now, () => {
+      sentCount += 1
+      return `t${ownId.slice(0, 3)}${now.toString(36).slice(-3)}${sentCount}`
+    })
+    await save($)
+    const added = (own.tasks ?? []).slice(-items.length)
+    for (const t of added) shownTasks.set(t.id, 'open:')
+    const peers = await livePeers($)
+    if (peers.length) await post($, 'all', `[task board] ${items.length} new task(s)${goal ? ` for "${goal}"` : ''}: take one with the task tool (action "take").`)
+    return `Added ${added.length} task(s)${goal ? ` under "${goal}"` : ''}: ${added.map(t => t.id).join(', ')}. ${peers.length ? `Told ${peers.length} live session(s).` : 'No other live session yet; any session that opens here sees them.'}`
+  }
+  const board = await boardNow($)
+  const lines = (list: readonly BoardEntry[]) => list.map(e => boardLine(e, ownId, now)).join('\n')
+  if (action === 'list') {
+    for (const e of board) shownTasks.set(e.task.id, signature(e))
+    return board.length ? boardBlock(`Task board for ${scope}:`, board, ownId, now) : 'The task board is empty. Add tasks with action "add".'
+  }
+  if (action === 'take') {
+    const found = typed ? findEntry(board, typed) : nextOpen(board, typeof input.goal === 'string' ? input.goal : undefined)
+    if (found === 'ambiguous') return `Nothing taken: ${typed} matches more than one task; use more of the id.`
+    if (!found) return typed ? `Nothing taken: no task on this board starts with ${typed}.\n${lines(board)}` : 'Nothing open to take.'
+    if (found.state === 'done') return `${found.task.id} is already done: ${found.result ?? ''}`
+    if (found.state === 'taken' && found.holder?.id !== ownId) return `${found.task.id} is taken by ${found.holder?.id.slice(0, 8)}. Pick another.\n${lines(board.filter(e => e.state === 'open'))}`
+    own = takeTask(own, found.task.id, now)
+    await save($)
+    const after = (await boardNow($)).find(e => e.task.id === found.task.id)
+    if (after?.holder && after.holder.id !== ownId) {
+      own = dropTake(own, found.task.id)
+      await save($)
+      return `${found.task.id} was taken by ${after.holder.id.slice(0, 8)} an instant earlier. Pick another.`
+    }
+    shownTasks.set(found.task.id, `taken:${ownId}`)
+    return `You took ${found.task.id}: ${found.task.text}\nClaim the files it touches with the claim tool, then finish it with action "done" and a short result.`
+  }
+  if (action === 'done' || action === 'drop') {
+    const found = typed ? findEntry(board, typed) : null
+    if (found === 'ambiguous') return `Nothing changed: ${typed} matches more than one task; use more of the id.`
+    if (!found) return typed ? `Nothing changed: no task on this board starts with ${typed}.` : 'Nothing changed: id is required.'
+    if (action === 'drop') {
+      if (found.holder?.id !== ownId || found.state !== 'taken') return `${found.task.id} is not taken by this session.`
+      own = dropTake(own, found.task.id)
+      await save($)
+      return `Gave back ${found.task.id}; it is open again.`
+    }
+    const result = typeof input.result === 'string' ? input.result.trim().slice(0, MAX_RESULT_CHARS) : ''
+    if (!result) return 'Nothing recorded: result is empty. Say what you did and where (files, branch, commit).'
+    if (found.state === 'taken' && found.holder?.id !== ownId) return `${found.task.id} is held by ${found.holder?.id.slice(0, 8)}; only the holder finishes it.`
+    own = finishTask(own, found.task.id, result, now)
+    await save($)
+    const told = found.author.id !== ownId
+    if (told) await post($, found.author.id, `[task board] ${found.task.id} done by ${ownId.slice(0, 8)}: ${result}`)
+    const open = board.filter(e => e.state === 'open' && e.task.id !== found.task.id).length
+    return `Recorded ${found.task.id} as done.${told ? ` Told ${found.author.id.slice(0, 8)}, who wrote it.` : ''} ${open} task(s) still open${open ? ': take the next with action "take".' : '.'}`
+  }
+  return 'Unknown action. Use list, add, take, done or drop.'
 }
 
 async function historyReport($: EngineInterface, input: Record<string, unknown>): Promise<string> {
@@ -595,6 +723,10 @@ const COMMAND_HELP = [
   '/peer-sessions history [<file>]     earlier sessions in this repository, or who wrote a file',
   '/peer-sessions pin <text>           pin a note for this repository for 24 h (everyone working here sees it)',
   '/peer-sessions unpin <id|all>       remove a note this session pinned',
+  '/peer-sessions tasks                the shared task board for this repository',
+  '/peer-sessions task <text>          add a task to the board',
+  '/peer-sessions take [<id>]          take a task (the next open one with no id)',
+  '/peer-sessions done <id> <result>   finish a task you took',
   '/peer-sessions help                 this list',
 ].join('\n')
 
@@ -620,6 +752,14 @@ async function runCommand($: EngineInterface, args: string): Promise<string> {
       return pin($, { text: rest.join(' ') })
     case 'unpin':
       return pin($, { unpin: rest[0] ?? 'all' })
+    case 'tasks':
+      return taskTool($, { action: 'list' })
+    case 'task':
+      return taskTool($, { action: 'add', text: rest.join(' ') })
+    case 'take':
+      return taskTool($, { action: 'take', id: rest[0] })
+    case 'done':
+      return taskTool($, { action: 'done', id: rest[0], result: rest.slice(1).join(' ') })
     case 'help':
       return COMMAND_HELP
     default:
@@ -711,6 +851,26 @@ async function registerSurface($: EngineInterface): Promise<void> {
     },
   })
   await $.tool.register({
+    name: 'task',
+    description:
+      'The shared task board for this repository: split one piece of work across Claude sessions. ' +
+      'action "add": items (up to 10 task texts) and an optional goal that groups them. "list": every task with who holds it and what finished tasks reported. ' +
+      '"take": id, or omit it for the next open task (optionally within a goal); the earliest take wins and a session that loses is told. ' +
+      '"done": id and result (what you did and where). "drop": give back a task you took. ' +
+      'A session that ends without finishing releases its tasks, and the board keeps 7 days.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['add', 'list', 'take', 'done', 'drop'] },
+        goal: { type: 'string', maxLength: MAX_GOAL_CHARS },
+        items: { type: 'array', items: { type: 'string', maxLength: MAX_TASK_TEXT }, maxItems: MAX_TASKS_PER_ADD },
+        id: { type: 'string', maxLength: 40 },
+        result: { type: 'string', maxLength: MAX_RESULT_CHARS },
+      },
+      required: ['action'],
+    },
+  })
+  await $.tool.register({
     name: 'peers',
     description: 'List the other live Claude sessions on this machine: folder, git checkout and branch, task, recent edits and claims.',
     inputSchema: { type: 'object', properties: {} },
@@ -770,6 +930,10 @@ export const register: Register = (on, options) => {
   on('tool.call', { tool: PIN_TOOL }, async ($, e) => ({
     result: await pin($, e as unknown as Record<string, unknown>).catch(error => `peer-sessions: pin failed (${String(error)}).`),
   })).catch(() => ({ result: 'peer-sessions: pin failed; nothing was pinned.' }))
+
+  on('tool.call', { tool: TASK_TOOL }, async ($, e) => ({
+    result: await taskTool($, e as unknown as Record<string, unknown>).catch(error => `peer-sessions: task failed (${String(error)}).`),
+  })).catch(() => ({ result: 'peer-sessions: task failed; the board is untouched.' }))
 
   on('tool.call', { tool: WAIT_TOOL }, async ($, e, next) => ({
     result: await waitFor($, e as unknown as Record<string, unknown>, next.signal).catch(error => `peer-sessions: wait ended early (${String(error)}).`),

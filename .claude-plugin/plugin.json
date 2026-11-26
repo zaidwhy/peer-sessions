@@ -1,7 +1,7 @@
 {
   "name": "peer-sessions",
-  "version": "0.5.2",
-  "description": "Parallel Claude Code sessions on one machine see each other, message and wait for each other, remember what earlier sessions did in a repository, and claim files, branches and ports. Holds back once before an edit or git command that would race a live peer.",
+  "version": "0.6.0",
+  "description": "Parallel Claude Code sessions on one machine see each other, message and wait for each other, remember what earlier sessions did in a repository, and claim files, branches and ports, and divide one job on a shared task board. Holds back once before an edit or git command that would race a live peer.",
   "author": { "name": "Zaid Ali Syed" },
   "license": "MIT",
   "homepage": "https://github.com/zaidwhy/peer-sessions",

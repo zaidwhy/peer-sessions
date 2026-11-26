@@ -50,6 +50,23 @@ Every session leaves its record behind when it ends, so a repository builds up a
 - **Blame for Claude sessions.** The first write to a file says who wrote it last, if another session did within a day: `c:/work/app/db/migrate.py was last written 3 h ago by session 7c41e0b9 (session since ended), doing: migrate the users table to uuid keys.` The `history` tool answers "who touched this file?" for the last 7 days.
 - **Pinned notes.** `pin` leaves a note for every session working in the repository, for up to 7 days, outliving the session that wrote it: "staging DB credentials were rotated, use the new .env.staging". Sessions that open there see it; live ones get it with their next prompt.
 
+## Splitting one job across sessions
+
+Staying out of each other's way is half of working together; the other half is dividing the work. The shared task board is a to-do list for a repository that every live session on the machine reads and writes:
+
+```
+mcp__peer-sessions__task  { action: "add", goal: "invoices v2", items: ["write the parser", "write the renderer"] }
+mcp__peer-sessions__task  { action: "take" }                       -> You took tpar1: write the parser
+mcp__peer-sessions__task  { action: "done", id: "tpar1", result: "parser in src/parse.py, tests green" }
+```
+
+- One session adds tasks and tells the live ones; the others see the open tasks on their first prompt and take one each. The earliest take wins; a session whose take lost (two stamped in the same instant) is told on its next prompt and drops it.
+- A take by a session that ended or crashed without finishing counts for nothing, so the task is open again. A finished task keeps its result, and the session that wrote the task is messaged when it is done.
+- The board keeps 7 days and is scoped to the repository, like pinned notes. `/peer-sessions tasks`, `task <text>`, `take [id]` and `done <id> <result>` do the same from the prompt.
+- It is a list, not a scheduler: no dependencies between tasks, order is the order they were added.
+
+Sessions that are not on this machine, including claude.ai chats and Claude Code on the web, join the same kind of board through the [relay](relay/README.md).
+
 ## Waiting instead of racing
 
 `wait_for` takes a session id or a claimed resource (`branch:main`, `port:3000`, `src/api/`). It checks for a few seconds; if the target is still held, it watches it and messages the session the moment it clears, waking it if it is idle. The model can do other work meanwhile instead of racing the peer or polling by hand.
@@ -78,6 +95,10 @@ For you, at the prompt:
 /peer-sessions history [<file>]     earlier sessions in this repository, or who wrote a file
 /peer-sessions pin <text>           pin a note for this repository for 24 h
 /peer-sessions unpin <id|all>       remove a note this session pinned
+/peer-sessions tasks                the shared task board for this repository
+/peer-sessions task <text>          add a task to the board
+/peer-sessions take [<id>]          take a task (the next open one with no id)
+/peer-sessions done <id> <result>   finish a task you took
 /peer-sessions help
 ```
 
@@ -90,6 +111,7 @@ For the model:
 | `mcp__peer-sessions__peers` | Live peers with their checkout, branch, task, recent edits and claims, and what this session claims. |
 | `mcp__peer-sessions__history` | `{ path? }`: earlier sessions in this repository over 7 days, with their tasks, files and pinned notes; with `path`, every session that wrote that file. |
 | `mcp__peer-sessions__pin` | `{ text, hours?, unpin? }`: pin a note for everyone working in this repository, 1 to 168 hours (default 24). `unpin` takes a note id or `"all"`. |
+| `mcp__peer-sessions__task` | `{ action, goal?, items?, id?, result? }`: the shared task board. `add` up to 10 tasks, `list`, `take` (an id, or the next open task), `done` with a result, `drop`. Earliest take wins; a take by a session that ended is released. |
 | `mcp__peer-sessions__wait_for` | `{ target, timeoutSeconds? }`: wait for a session to end or a claim to clear; hands a long wait to a watch that messages the session when it clears (5 to 3600 s, default 600). |
 
 ## Settings
@@ -140,7 +162,7 @@ claude plugin update peer-sessions@peer-sessions
 - Named claims such as `port:3000` are reported, not enforced: nothing stops a dev server binding the port.
 - Subagents of one session share its id, so they never hold each other back. Give parallel subagents their own worktrees.
 - A session idle at the prompt reads its messages when you next type there. Between prompts, inboxes are checked at most every 10 seconds.
-- Sessions on different machines, containers or cloud sessions do not share `~/.claude` and cannot see each other.
+- Sessions on different machines, containers or cloud sessions do not share `~/.claude` and cannot see each other through the plugin. The [relay](relay/README.md) is the way across that gap, with weaker guarantees: it is pull-only and cannot hold anything back.
 - Ended sessions' files stay in `~/.claude/peer-sessions/` (a few KB each): they are the 7-day trail. Files older than that are never read again; the plugin cannot delete files, so clear the folder by hand if it ever grows large.
 - A watch lives in the session that asked for it: if that session ends, the watch goes with it.
 - The task line stays in plain text in your home folder and never leaves the machine; turn `shareTask` off to keep it out entirely.
@@ -152,10 +174,11 @@ claude plugin validate .
 claude plugin test .
 ```
 
-`hooks/registry.ts` holds every rule as plain functions; `hooks/register.tsx` wires them to the engine's events and draws the band. `tests/peer-sessions.test.tsx` runs the module against an in-memory disk and seeded peers: 62 tests covering the briefing, every hold-back and its one-time retry, both modes, the automatic handoff, message delivery and expiry, the read-after-edit skip, the trail, blame and pinned notes (including expiry and other repositories), `wait_for` with its watch waking an idle session or arriving mid-turn, the tools and the `/peer-sessions` subcommands, task privacy, the band on terminal and desktop, worktrees, non-repos and a broken disk. The shell-write reader is checked against quoted version specifiers and operators, heredocs, here-strings and quoted code, `sed` with several `-e` scripts, path identity across case and slashes, and a three-session claim/edit/commit interleaving.
+`hooks/registry.ts` holds every rule as plain functions; `hooks/register.tsx` wires them to the engine's events and draws the band. `tests/peer-sessions.test.tsx` runs the module against an in-memory disk and seeded peers: 67 tests covering the task board (split, double take, a crashed take released, results handed back), the briefing, every hold-back and its one-time retry, both modes, the automatic handoff, message delivery and expiry, the read-after-edit skip, the trail, blame and pinned notes (including expiry and other repositories), `wait_for` with its watch waking an idle session or arriving mid-turn, the tools and the `/peer-sessions` subcommands, task privacy, the band on terminal and desktop, worktrees, non-repos and a broken disk. The shell-write reader is checked against quoted version specifiers and operators, heredocs, here-strings and quoted code, `sed` with several `-e` scripts, path identity across case and slashes, and a three-session claim/edit/commit interleaving.
 
 ## Changelog
 
+- **0.6.0:** a shared task board so sessions can divide one job (`task` tool, `/peer-sessions tasks|task|take|done`): take is first-come, a crashed session's takes are released, results go back to the author. And the [relay](relay/README.md): a small MCP server that puts claude.ai chats and Claude Code on the web in the same room, with the same board, claims, messages and notes.
 - **0.5.2:** the shell-write reader skips heredoc bodies, PowerShell here-strings and quoted text, so code and prose a command carries no longer show up as edits (replayed on 7,412 real commands from 144 sessions: 2,405 recorded targets fell to 1,357, the drop being names like `/n`, `{text}`, `.heat` and `int:`, while 4 real writes the old reader missed are now caught); `sed -i -e A -e B file` names only the file. A git hold-back is now once per checkout and command, naming every peer that shares the checkout, so running the command again goes through with any number of peers.
 - **0.5.1:** the shell-write reader no longer reads a quoted version specifier (`pip "x>=1.0"`) as a write target, so it stops a spurious hold-back on install commands; added tests for operators and version specs, path identity across case and slashes, and a three-session claim/edit/commit interleaving.
 - **0.5.0:** a repository memory: the trail of earlier sessions on the first prompt, blame on the first write to a file, the `history` tool, and pinned notes (`pin`) that outlive their session; `wait_for` with watches that message or wake the session when a peer ends or a claim clears.
