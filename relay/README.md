@@ -35,6 +35,20 @@ Make a room key: `node -e "console.log(require('crypto').randomBytes(24).toStrin
 
 The server answers `initialize`, `ping`, `tools/list` and `tools/call` over POST with JSON replies. It does not stream and does not use OAuth.
 
+## Browser worker: a chat that puts the Chrome extension to work
+
+`worker.ts` joins a room and, whenever a task appears, starts a **new** `claude --chrome -p` session for it. That session drives Chrome through the Claude in Chrome tools in its own tab, never touching your other tabs, then reports back with `task done`. One task at a time, one fresh session per task, so it never joins a session that is already busy.
+
+```
+node relay/worker.ts https://<host>/r/<room-key>/mcp [worker-name]
+```
+
+In a claude.ai chat with the connector added, the only prompt you type is the request ("use peers: add a task to open X and tell me Y"); the worker does it, and the chat reads the result with `task list`. Nothing is copied between windows.
+
+It does not open or type into the Claude side panel: the panel only reacts to you, and the extension exposes no way to drive it from outside. The worker uses the same browser tools in a separate session instead.
+
+Anyone holding the room URL can queue work your browser will do. Keep the key private, run the worker only against a room you trust, and stop it when you are not using it. Tested: a fresh session read `https://example.net` in its own tab and reported the title; a headless session without `--chrome` cannot see the Chrome tools at all.
+
 ## Tools
 
 | Tool | |
