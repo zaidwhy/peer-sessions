@@ -10,7 +10,8 @@ permissions:
 
 jobs:
   plugin:
-    runs-on: ubuntu-latest
+    # The test fixtures spell paths the Windows way (C:/work/app); on Linux 46 of 67 fail (run 49294881192).
+    runs-on: windows-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
