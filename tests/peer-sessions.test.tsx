@@ -3,7 +3,10 @@ import type { On } from 'claude-code'
 
 import { describePeer, durationText, gitBranch, gitDir, intentFrom, normPath, normResource, racingGitVerb, shellWriteTargets, SHAPE } from '../hooks/registry'
 
-const HOME = 'C:/Users/dev'
+// The host refuses fs paths that are not absolute for the OS it runs on, so the fake home
+// has to look like a real one there: a drive path on Windows, a rooted one elsewhere.
+const onWindows = /^[a-zA-Z]:/.test((import.meta as { dir?: string }).dir ?? '')
+const HOME = onWindows ? 'C:/Users/dev' : '/home/dev'
 const DIR = `${HOME}/.claude/peer-sessions`
 const OWN_ID = 'aaaaaaaa-own-session'
 const PEER_ID = 'bbbbbbbb-peer-session'
@@ -126,6 +129,17 @@ test('only state-changing git commands count as racing', () => {
   expect(racingGitVerb('git fetch origin && git push')).toBe('push')
   expect(racingGitVerb('git status -sb')).toBe(null)
   expect(racingGitVerb('git log --oneline -5')).toBe(null)
+})
+
+// The rest of the suite spells paths the Windows way; this pins the same readers on POSIX input, case kept.
+test('shell targets, git dirs and resources keep POSIX paths and their case', () => {
+  const cwd = '/work/App'
+  expect(shellWriteTargets('npm test >> logs/Run.log', cwd)).toEqual(['/work/App/logs/Run.log'])
+  expect(shellWriteTargets("cd ../lib && sed -i 's/a/b/' X.py", cwd)).toEqual(['/work/lib/X.py'])
+  expect(gitDir('git -C ../Other commit -m x', cwd)).toBe('/work/Other')
+  expect(gitDir('cd "/work/Other" && git push', cwd)).toBe('/work/Other')
+  expect(normResource('src\\api\\', cwd)).toBe('/work/App/src/api')
+  expect(normResource('README.md', cwd)).toBe('/work/App/README.md')
 })
 
 test('short replies and harness messages never replace the task', () => {
