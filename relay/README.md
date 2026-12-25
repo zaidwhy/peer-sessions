@@ -24,11 +24,11 @@ Every session in the room can `join`, see `peers`, `message` each other, `claim`
 Node 24 (tested on 24.17; it runs the TypeScript directly, no build step):
 
 ```
-node relay/server.ts                 # PORT=8787, rooms stored in ./relay-data (override with RELAY_DATA)
+node relay/server.ts                 # 127.0.0.1:8787, rooms in ./relay-data (override with HOST, PORT, RELAY_DATA)
 node --test relay/roundtrip.ts       # 7 tests against a real server on a free port
 ```
 
-Make a room key: `node -e "console.log(require('crypto').randomBytes(24).toString('base64url'))"`. The server is plain HTTP; put it behind HTTPS (a reverse proxy, a tunnel such as `cloudflared tunnel --url http://localhost:8787`, or any host that terminates TLS) before connecting anything from the web.
+Make a room key: `node -e "console.log(require('crypto').randomBytes(24).toString('base64url'))"`. The server is plain HTTP and listens on this machine only; set `HOST=0.0.0.0` in a container. Put it behind HTTPS (a reverse proxy, a tunnel such as `cloudflared tunnel --url http://localhost:8787`, or any host that terminates TLS) before connecting anything from the web.
 
 ## Connect
 

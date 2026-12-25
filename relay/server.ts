@@ -161,5 +161,7 @@ export function relay(store: Store, clock: () => number = Date.now) {
 if (import.meta.main) {
   const port = Number(process.env.PORT ?? 8787)
   const dir = process.env.RELAY_DATA ?? join(process.cwd(), 'relay-data')
-  relay(fileStore(dir)).listen(port, () => console.log(`peer-sessions relay on :${port}, rooms in ${dir}`))
+  // Loopback unless asked: the room key is the only credential, and the HTTPS proxy runs beside this.
+  const host = process.env.HOST ?? '127.0.0.1'
+  relay(fileStore(dir)).listen(port, host, () => console.log(`peer-sessions relay on ${host}:${port}, rooms in ${dir}`))
 }
