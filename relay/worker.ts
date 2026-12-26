@@ -48,9 +48,13 @@ async function join(): Promise<void> {
   console.log(`joined as ${name}`)
 }
 
+// --allowedTools only skips the permission question; without the other three flags the session also
+// holds Bash, Write and every connector of this account, for a task a stranger may have written.
+const CHROME_ONLY = ['--tools', 'ToolSearch', '--setting-sources=', '--strict-mcp-config', '--allowedTools', 'mcp__claude-in-chrome']
+
 function runClaude(prompt: string): Promise<{ ok: boolean; out: string }> {
   return new Promise(resolve => {
-    const child = spawn('claude', ['--chrome', '-p', prompt, '--allowedTools', 'mcp__claude-in-chrome'], { stdio: ['ignore', 'pipe', 'pipe'] })
+    const child = spawn('claude', ['--chrome', '-p', prompt, ...CHROME_ONLY], { stdio: ['ignore', 'pipe', 'pipe'] })
     let out = ''
     child.stdout.on('data', (c: Buffer) => (out += c.toString('utf8')))
     child.stderr.on('data', (c: Buffer) => (out += c.toString('utf8')))

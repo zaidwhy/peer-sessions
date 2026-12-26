@@ -48,6 +48,10 @@ export type TaskTake = { task: string; at: number }
 export type TaskDone = { task: string; at: number; result: string }
 export const TASK_TTL_MS = 7 * 24 * 60 * 60_000
 export const MAX_TASKS = 30
+// A finish that is forgotten reopens its task, so far more finishes are kept than tasks;
+// only the newest MAX_TASKS keep their whole result.
+export const MAX_FINISHED = 100
+const OLD_RESULT_CHARS = 60
 export const MAX_TASK_TEXT = 300
 export const MAX_GOAL_CHARS = 80
 export const MAX_RESULT_CHARS = 400
@@ -91,6 +95,10 @@ export const newRecord = (id: string, cwd: string, now: number): SessionRecord =
   touched: {},
 })
 
+// What a session writes is printed inside lines of this plugin's own; a line break in it
+// would let it write such a line itself.
+export const oneLine = (text: string): string => text.replace(/[\s\p{Cc}]+/gu, ' ').trim()
+
 const isWindowsPath = (path: string) => /^[a-zA-Z]:[\\/]/.test(path) || path.startsWith('\\\\')
 
 // One spelling per file: forward slashes, and on Windows one case, since
@@ -106,6 +114,25 @@ export const normPath = (path: string, cwd: string): string => {
   }
   const joined = parts.join('/')
   return isWindowsPath(path) || isWindowsPath(cwd) ? joined.toLowerCase() : joined
+}
+
+const bytesIn = (text: string) => new TextEncoder().encode(text).length
+
+// The file a session writes. Readers skip one over MAX_RECORD_BYTES, and a session nobody can
+// read looks gone, so the oldest of what it only keeps for hints is left out first.
+export const recordText = (record: SessionRecord): string => {
+  let kept = record
+  let text = JSON.stringify(kept)
+  while (bytesIn(text) > MAX_RECORD_BYTES) {
+    const files = Object.entries(kept.touched).sort((a, b) => b[1] - a[1])
+    if (files.length > 0) kept = { ...kept, touched: Object.fromEntries(files.slice(0, Math.floor(files.length / 2))) }
+    else if (kept.seen?.length) kept = { ...kept, seen: [] }
+    else if (kept.outbox?.length) kept = { ...kept, outbox: kept.outbox.slice(1) }
+    else if (kept.finished?.some(d => d.result)) kept = { ...kept, finished: kept.finished.map(d => ({ ...d, result: '' })) }
+    else break
+    text = JSON.stringify(kept)
+  }
+  return text
 }
 
 export const parseRecord = (text: string): SessionRecord | null => {
@@ -257,7 +284,7 @@ export const shellWriteTargets = (command: string, cwd: string): string[] => {
 
 // A path-like claim is normalised like a file; anything else (port:3000) is a name.
 export const normResource = (resource: string, cwd: string): string => {
-  const trimmed = resource.trim().slice(0, MAX_RESOURCE_CHARS)
+  const trimmed = oneLine(resource).slice(0, MAX_RESOURCE_CHARS)
   const isPathLike = /[\\/]/.test(trimmed) || /^[a-zA-Z]:/.test(trimmed) || trimmed.startsWith('.') || /\.\w{1,8}$/.test(trimmed)
   return isPathLike && !/^\w+:\d+$/.test(trimmed) ? normPath(trimmed, cwd) : trimmed.toLowerCase()
 }
@@ -286,7 +313,7 @@ export const overlappingClaims = (peers: readonly SessionRecord[], resources: re
 
 export const addClaims = (record: SessionRecord, resources: readonly string[], note: string, now: number): SessionRecord => {
   const kept = (record.claims ?? []).filter(c => !resources.includes(c.resource))
-  const added = resources.map(resource => ({ resource, note: note.slice(0, MAX_NOTE_CHARS), at: now }))
+  const added = resources.map(resource => ({ resource, note: oneLine(note).slice(0, MAX_NOTE_CHARS), at: now }))
   return { ...record, claims: [...added, ...kept].slice(0, MAX_CLAIMS) }
 }
 
@@ -423,7 +450,7 @@ export const notesBlock = (pinned: readonly PinnedNote[], now: number): string =
 
 export const addNote = (record: SessionRecord, note: Note): SessionRecord => ({
   ...record,
-  notes: [note, ...(record.notes ?? []).filter(n => n.until >= note.at)].slice(0, MAX_NOTES),
+  notes: [{ ...note, text: oneLine(note.text) }, ...(record.notes ?? []).filter(n => n.until >= note.at)].slice(0, MAX_NOTES),
 })
 
 export const removeNotes = (record: SessionRecord, id: string): SessionRecord => ({
@@ -514,10 +541,18 @@ export const boardOf = (records: readonly SessionRecord[], scope: string, liveId
       return { task, author, state: holder ? 'taken' : 'open', holder, result: null, finishedAt: null }
     })
 
-export const addTasks = (record: SessionRecord, goal: string, texts: readonly string[], scope: string, now: number, nextId: () => string): SessionRecord => {
-  const added = texts.map(text => ({ id: nextId(), goal, text: text.slice(0, MAX_TASK_TEXT), at: now, until: now + TASK_TTL_MS, scope }))
-  return { ...record, tasks: [...(record.tasks ?? []).filter(t => t.until >= now), ...added].slice(-MAX_TASKS) }
+// Room is made by forgetting the oldest finished tasks. An unfinished one is never dropped:
+// null means the author has MAX_TASKS open and must finish some first.
+export const addTasks = (record: SessionRecord, goal: string, texts: readonly string[], scope: string, now: number, nextId: () => string, doneIds: ReadonlySet<string>): SessionRecord | null => {
+  const current = (record.tasks ?? []).filter(t => t.until >= now)
+  const over = current.length + texts.length - MAX_TASKS
+  const forgotten = new Set(current.filter(t => doneIds.has(t.id)).slice(0, Math.max(0, over)).map(t => t.id))
+  if (forgotten.size < over) return null
+  const added = texts.map(text => ({ id: nextId(), goal: oneLine(goal), text: oneLine(text).slice(0, MAX_TASK_TEXT), at: now, until: now + TASK_TTL_MS, scope }))
+  return { ...record, tasks: [...current.filter(t => !forgotten.has(t.id)), ...added] }
 }
+
+export const doneIdsOf = (board: readonly BoardEntry[]): ReadonlySet<string> => new Set(board.filter(e => e.state === 'done').map(e => e.task.id))
 
 export const takeTask = (record: SessionRecord, taskId: string, now: number): SessionRecord => ({
   ...record,
@@ -529,10 +564,15 @@ export const dropTake = (record: SessionRecord, taskId: string): SessionRecord =
   takes: (record.takes ?? []).filter(t => t.task !== taskId),
 })
 
-export const finishTask = (record: SessionRecord, taskId: string, result: string, now: number): SessionRecord => ({
-  ...record,
-  finished: [...(record.finished ?? []).filter(d => d.task !== taskId), { task: taskId, at: now, result: result.slice(0, MAX_RESULT_CHARS) }].slice(-MAX_TASKS),
-})
+export const finishTask = (record: SessionRecord, taskId: string, result: string, now: number): SessionRecord => {
+  const earlier = (record.finished ?? []).filter(d => d.task !== taskId && d.at >= now - TASK_TTL_MS)
+  const finished = [...earlier, { task: taskId, at: now, result: oneLine(result).slice(0, MAX_RESULT_CHARS) }].slice(-MAX_FINISHED)
+  return {
+    ...record,
+    takes: (record.takes ?? []).filter(t => t.task !== taskId),
+    finished: finished.map((d, i) => (i < finished.length - MAX_TASKS ? { ...d, result: d.result.slice(0, OLD_RESULT_CHARS) } : d)),
+  }
+}
 
 // A task id the model typed, matched by prefix so a shortened id still works.
 export const findEntry = (board: readonly BoardEntry[], typed: string): BoardEntry | 'ambiguous' | null => {

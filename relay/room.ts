@@ -9,6 +9,7 @@ import {
   addTasks,
   boardBlock,
   boardOf,
+  doneIdsOf,
   dropTake,
   finishTask,
   findEntry,
@@ -23,12 +24,14 @@ import {
   takeTask,
   agoText,
   durationText,
+  oneLine,
   MAX_CLAIMS,
   MAX_GOAL_CHARS,
   MAX_NOTE_HOURS,
   MAX_NOTE_TEXT,
   MAX_RESULT_CHARS,
   MAX_TASK_TEXT,
+  MAX_TASKS,
   MAX_TASKS_PER_ADD,
   type SessionRecord,
 } from '../hooks/registry.ts'
@@ -38,7 +41,11 @@ export const SCOPE = 'room'
 // hours apart, so "live" here is far looser than the terminal plugin's three minutes.
 export const LIVE_MS = 20 * 60_000
 export const MAIL_TTL_MS = 24 * 60 * 60_000
+// Tasks and notes last at most this long, so a room unused for it holds nothing.
+export const ROOM_TTL_MS = 7 * 24 * 60 * 60_000
 export const MAX_SEATS = 50
+// Quiet and departed sessions keep their tasks on the board, so more are stored than may be live.
+export const MAX_STORED_SEATS = 200
 export const MAX_MAIL = 200
 export const MAX_NAME = 40
 export const MAX_TEXT = 600
@@ -51,8 +58,10 @@ export type RoomState = { seats: Record<string, Seat>; mail: Mail[]; cursor: Rec
 export const emptyRoom = (): RoomState => ({ seats: {}, mail: [], cursor: {}, counter: 0 })
 
 type Args = Record<string, unknown>
-const text = (v: unknown, max: number) => (typeof v === 'string' ? v.trim().slice(0, max) : '')
+const text = (v: unknown, max: number) => (typeof v === 'string' ? oneLine(v).slice(0, max) : '')
 const short = (id: string) => id.slice(0, 8)
+
+const hasWork = (seat: Seat) => (seat.rec.tasks ?? []).length + (seat.rec.finished ?? []).length + (seat.rec.notes ?? []).length > 0
 
 const isLive = (seat: Seat, now: number) => now - seat.seenAt <= LIVE_MS && !seat.rec.ended
 
@@ -117,9 +126,9 @@ export class Room {
   private prune(now: number) {
     // Seats gone for a day carry nothing worth keeping; their tasks age out with the 7-day TTL.
     for (const [id, seat] of Object.entries(this.state.seats)) {
-      const hasWork = (seat.rec.tasks ?? []).length + (seat.rec.finished ?? []).length + (seat.rec.notes ?? []).length > 0
-      if (now - seat.seenAt > (hasWork ? 7 * 24 * 60 * 60_000 : MAIL_TTL_MS)) delete this.state.seats[id]
+      if (now - seat.seenAt > (hasWork(seat) ? ROOM_TTL_MS : MAIL_TTL_MS)) delete this.state.seats[id]
     }
+    for (const id of Object.keys(this.state.cursor)) if (!this.state.seats[id]) delete this.state.cursor[id]
     this.state.mail = this.state.mail.filter(m => m.at >= now - MAIL_TTL_MS).slice(-MAX_MAIL)
   }
 
@@ -146,9 +155,18 @@ export class Room {
     }
   }
 
+  // The quietest session that left no work behind gives up its place first.
+  private hasStoredSeat(now: number): boolean {
+    const seats = Object.entries(this.state.seats)
+    if (seats.length < MAX_STORED_SEATS) return true
+    const spare = seats.filter(([, s]) => !isLive(s, now) && !hasWork(s)).sort((a, b) => a[1].seenAt - b[1].seenAt)[0]
+    if (spare) delete this.state.seats[spare[0]]
+    return spare !== undefined
+  }
+
   private join(id: string, args: Args, now: number): string {
     const known = this.state.seats[id]
-    if (!known && Object.keys(this.state.seats).length >= MAX_SEATS) return `Room is full (${MAX_SEATS} sessions). Ask a member to leave.`
+    if (!known && (this.live(now).length >= MAX_SEATS || !this.hasStoredSeat(now))) return `Room is full (${MAX_SEATS} live sessions, ${MAX_STORED_SEATS} remembered). Ask a member to leave.`
     const surface = text(args.surface, MAX_SURFACE) || 'unknown'
     const name = text(args.name, MAX_NAME) || `${surface}-${short(id).slice(0, 4)}`
     const clash = Object.values(this.state.seats).find(s => s.rec.id !== id && isLive(s, now) && s.name.toLowerCase() === name.toLowerCase())
@@ -169,7 +187,8 @@ export class Room {
 
   private leave(id: string): string {
     const seat = this.state.seats[id]
-    if (seat) seat.rec = { ...seat.rec, ended: true, claims: [] }
+    if (seat && hasWork(seat)) seat.rec = { ...seat.rec, ended: true, claims: [] }
+    else delete this.state.seats[id]
     return 'Left the room. Anything you took and did not finish is open again.'
   }
 
@@ -199,7 +218,6 @@ export class Room {
     }
     this.state.counter += 1
     this.state.mail.push({ id: this.state.counter, from: id, to: target, text: body, at: now })
-    this.state.cursor[id] = this.state.counter
     const reach = target === 'all' ? `all ${this.live(now, id).length} live session(s)` : this.label(this.state.seats[target], target)
     return `Sent to ${reach}. They read it the next time their model calls this server; it is kept 24 h.`
   }
@@ -241,13 +259,15 @@ export class Room {
     const typed = text(args.id, 40)
     if (action === 'add') {
       const raw: unknown[] = Array.isArray(args.items) ? args.items : typeof args.text === 'string' ? [args.text] : []
-      const items = raw.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map(x => x.trim()).slice(0, MAX_TASKS_PER_ADD)
+      const items = raw.map(x => text(x, MAX_TASK_TEXT)).filter(Boolean).slice(0, MAX_TASKS_PER_ADD)
       if (!items.length) return `Nothing added: items needs at least one task of up to ${MAX_TASK_TEXT} characters.`
       const goal = text(args.goal, MAX_GOAL_CHARS)
-      seat.rec = addTasks(seat.rec, goal, items, SCOPE, now, () => {
+      const withTasks = addTasks(seat.rec, goal, items, SCOPE, now, () => {
         this.state.counter += 1
         return `t${id.slice(0, 3)}${this.state.counter}`
-      })
+      }, doneIdsOf(this.boardNow(now)))
+      if (!withTasks) return `Nothing added: you would have more than ${MAX_TASKS} unfinished tasks. Finish some first (action "done").`
+      seat.rec = withTasks
       const added = (seat.rec.tasks ?? []).slice(-items.length)
       return `Added ${added.length} task(s)${goal ? ` under "${goal}"` : ''}: ${added.map(t => t.id).join(', ')}.`
     }

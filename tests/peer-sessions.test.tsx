@@ -1,7 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import { describePeer, durationText, gitBranch, gitDir, intentFrom, normPath, normResource, racingGitVerb, shellWriteTargets, SHAPE } from '../hooks/registry'
+import { describePeer, durationText, finishTask, gitBranch, gitDir, intentFrom, MAX_RECORD_BYTES, MAX_TOUCHED, newRecord, normPath, normResource, parseRecord, racingGitVerb, recordText, shellWriteTargets, SHAPE, takeTask, type SessionRecord } from '../hooks/registry'
 
 // The host refuses fs paths that are not absolute for the OS it runs on, so the fake home
 // has to look like a real one there: a drive path on Windows, a rooted one elsewhere.
@@ -1050,4 +1050,38 @@ test('the person can add, list, take and finish tasks from /peer-sessions', asyn
   expect((await run('tasks')).text).toContain(`${id} [open] write the migration script`)
   expect((await run('take')).text).toContain(`You took ${id}`)
   expect((await run(`done ${id} migrated 3 tables`)).text).toContain(`Recorded ${id} as done`)
+})
+
+test('a record too big for readers is written without its oldest edits, and still names the task board', () => {
+  const touched = Object.fromEntries(Array.from({ length: MAX_TOUCHED }, (_, n) => [`c:/work/app/${'deep/'.repeat(80)}${n}.py`, n]))
+  const record: SessionRecord = { ...newRecord('aaaaaaaa', 'C:/work/app', 1), touched, tasks: [{ id: 't1', goal: '', text: 'keep me', at: 1, until: 2, scope: 's' }] }
+  expect(JSON.stringify(record).length).toBeGreaterThan(MAX_RECORD_BYTES)
+  const text = recordText(record)
+  expect(text.length).toBeLessThanOrEqual(MAX_RECORD_BYTES)
+  const read = parseRecord(text)
+  expect(read?.tasks?.[0]?.text).toBe('keep me')
+  expect(Object.values(read?.touched ?? {})).toContain(MAX_TOUCHED - 1)
+  expect(Object.values(read?.touched ?? {})).not.toContain(0)
+})
+
+test('a finished task stays done after many more finishes, and frees its take', () => {
+  let record = takeTask(newRecord('aaaaaaaa', 'C:/work/app', 1), 'first', 1)
+  record = finishTask(record, 'first', 'the first result', 1)
+  for (let n = 0; n < 60; n += 1) record = finishTask(record, `later${n}`, 'ok', 2)
+  expect(record.finished?.[0]?.task).toBe('first')
+  expect(record.takes).toEqual([])
+})
+
+test('a session with 30 unfinished tasks is refused another, and keeps the first', async ($, on) => {
+  const w = world(on)
+  await w.clock.set(10 * 24 * HOUR)
+  await $.session.start(start)
+  const items = Array.from({ length: 10 }, (_, n) => `job ${n}`)
+  for (let n = 0; n < 3; n += 1) await $.tool.call({ tool: TASK, action: 'add', items })
+  const first = w.ownRecord().tasks[0].id
+  expect(JSON.stringify(await $.tool.call({ tool: TASK, action: 'add', items: ['one more'] }))).toContain('more than 30 unfinished tasks')
+  expect(w.ownRecord().tasks[0].id).toBe(first)
+  await $.tool.call({ tool: TASK, action: 'done', id: first, result: 'done' })
+  expect(JSON.stringify(await $.tool.call({ tool: TASK, action: 'add', items: ['one\nmore'] }))).toContain('Added 1 task')
+  expect(w.ownRecord().tasks.at(-1).text).toBe('one more')
 })

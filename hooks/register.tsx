@@ -23,6 +23,10 @@ import {
   addMessage,
   addNote,
   addTasks,
+  doneIdsOf,
+  oneLine,
+  recordText,
+  MAX_TASKS,
   boardBlock,
   boardLine,
   boardOf,
@@ -158,7 +162,7 @@ async function ensureOwn($: EngineInterface): Promise<SessionRecord | null> {
 
 async function save($: EngineInterface): Promise<void> {
   const dir = await dirOf($)
-  if (own && dir) await $.fs.write(fileOf(dir, own.id), JSON.stringify(own))
+  if (own && dir) await $.fs.write(fileOf(dir, own.id), recordText(own))
 }
 
 type Checkout = { repo: string; branch: string | null; common: string | null }
@@ -369,7 +373,7 @@ async function post($: EngineInterface, to: string, text: string): Promise<Messa
   if (!(await ensureOwn($)) || !own) return null
   const now = await $.clock.now()
   sentCount += 1
-  const message: Message = { id: `${own.id.slice(0, 8)}-${now}-${sentCount}`, to, text: text.slice(0, MAX_MESSAGE_CHARS), at: now }
+  const message: Message = { id: `${own.id.slice(0, 8)}-${now}-${sentCount}`, to, text: oneLine(text).slice(0, MAX_MESSAGE_CHARS), at: now }
   own = addMessage(own, message)
   await save($)
   return message
@@ -557,10 +561,13 @@ async function taskTool($: EngineInterface, input: Record<string, unknown>): Pro
     const items = raw.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map(x => x.trim()).slice(0, MAX_TASKS_PER_ADD)
     if (!items.length) return `Nothing added: items must hold at least one task of up to ${MAX_TASK_TEXT} characters.`
     const goal = typeof input.goal === 'string' ? input.goal.trim().slice(0, MAX_GOAL_CHARS) : ''
-    own = addTasks(own, goal, items, scope, now, () => {
+    const doneIds = doneIdsOf(await boardNow($))
+    const withTasks = addTasks(own, goal, items, scope, now, () => {
       sentCount += 1
       return `t${ownId.slice(0, 3)}${now.toString(36).slice(-3)}${sentCount}`
-    })
+    }, doneIds)
+    if (!withTasks) return `Nothing added: this session would have more than ${MAX_TASKS} unfinished tasks. Finish some first (action "done").`
+    own = withTasks
     await save($)
     const added = (own.tasks ?? []).slice(-items.length)
     for (const t of added) shownTasks.set(t.id, 'open:')

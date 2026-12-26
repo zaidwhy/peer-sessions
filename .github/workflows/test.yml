@@ -17,9 +17,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
       # The plugin is a function-hooks module that only Claude Code can load, so the CLI is the test runner.
       - run: npm install -g @anthropic-ai/claude-code
       - run: claude --version
       - run: claude plugin validate .
       - run: claude plugin test .
+      - run: node --test relay/roundtrip.ts

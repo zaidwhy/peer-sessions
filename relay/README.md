@@ -24,11 +24,11 @@ Every session in the room can `join`, see `peers`, `message` each other, `claim`
 Node 24 (tested on 24.17; it runs the TypeScript directly, no build step):
 
 ```
-node relay/server.ts                 # 127.0.0.1:8787, rooms in ./relay-data (override with HOST, PORT, RELAY_DATA)
-node --test relay/roundtrip.ts       # 7 tests against a real server on a free port
+node relay/server.ts                 # 127.0.0.1:8787, rooms in ./relay-data (override with HOST, PORT, RELAY_DATA, RELAY_KEYS)
+node --test relay/roundtrip.ts       # 16 tests against a real server on a free port
 ```
 
-Make a room key: `node -e "console.log(require('crypto').randomBytes(24).toString('base64url'))"`. The server is plain HTTP and listens on this machine only; set `HOST=0.0.0.0` in a container. Put it behind HTTPS (a reverse proxy, a tunnel such as `cloudflared tunnel --url http://localhost:8787`, or any host that terminates TLS) before connecting anything from the web.
+Make a room key: `node -e "console.log(require('crypto').randomBytes(24).toString('base64url'))"`. The server is plain HTTP and listens on this machine only; set `HOST=0.0.0.0` in a container. Before it is reachable from outside, set `RELAY_KEYS` to your room keys, comma separated: without it anyone who finds the server can open rooms of their own, up to the limit. Put it behind HTTPS (a reverse proxy, a tunnel such as `cloudflared tunnel --url http://localhost:8787`, or any host that terminates TLS) before connecting anything from the web.
 
 ## Connect
 
@@ -49,6 +49,8 @@ In a claude.ai chat with the connector added, the only prompt you type is the re
 
 It does not open or type into the Claude side panel: the panel only reacts to you, and the extension exposes no way to drive it from outside. The worker uses the same browser tools in a separate session instead.
 
+That session is started with the Chrome tools and nothing else: no Bash, no file tools, none of your connectors. Until 0.6.1 it was not: `--allowedTools` only skips the permission question, and a task session on the author's machine held 551 tools, Bash and Gmail among them. With the flags now used it holds 21. If you ran the worker from 0.6.0 against a room other people could write to, look at what it was asked to do.
+
 Anyone holding the room URL can queue work your browser will do. Keep the key private, run the worker only against a room you trust, and stop it when you are not using it. Tested: a fresh session read `https://example.net` in its own tab and reported the title; a headless session without `--chrome` cannot see the Chrome tools at all.
 
 ## Tools
@@ -66,8 +68,8 @@ Anyone holding the room URL can queue work your browser will do. Keep the key pr
 
 ## Limits and status
 
-- Caps: 64 KB per request, 50 sessions and 200 messages per room, 200 rooms per server, 10 tasks per `add`.
+- Caps: 64 KB per request, 50 live sessions (200 remembered) and 200 messages per room, 200 rooms per server, 10 tasks per `add`, 30 unfinished tasks per session. A room unused for 7 days is deleted when a new one is opened.
 - State is one JSON file per room, written through a temp file and renamed, so a crash never leaves half a room.
 - A session's identity is the `Mcp-Session-Id` header the server issues at `initialize`. A client that reconnects gets a new identity and joins again.
-- **Verified:** the protocol round trip, the board, messages, claims, expiry, restart survival and the input caps, in `relay/roundtrip.ts`, and a `curl` round trip against the running server.
+- **Verified:** the protocol round trip, the board, messages, claims, expiry, restart survival, malformed requests and the caps, in `relay/roundtrip.ts`, and a `curl` round trip against the running server.
 - **Not verified:** a real claude.ai connector (blocked by org permission when tried) or Claude Code on the web talking to a deployed copy. Whether claude.ai accepts an authless connector URL with the key in the path, and whether Claude Code on the web's sandbox can reach your host, should be checked on first connect. Nothing here is deployed.

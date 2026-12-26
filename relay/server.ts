@@ -1,18 +1,21 @@
 // An MCP server (streamable HTTP, JSON replies) that puts claude.ai chats and Claude Code
 // on the web in one room. Each room is a URL: /r/<key>/mcp. Whoever holds the URL is in the
 // room, so the key is the credential: 24+ characters, never logged, rotate by changing it.
+// Anyone who reaches the server can open a room of their own; RELAY_KEYS limits it to yours.
 
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { join } from 'node:path'
 
-import { Room, emptyRoom, type RoomState } from './room.ts'
+import { ROOM_TTL_MS, Room, emptyRoom, type RoomState } from './room.ts'
 import { MAX_RESULT_CHARS, MAX_GOAL_CHARS, MAX_TASK_TEXT, MAX_TASKS_PER_ADD, MAX_NOTE_TEXT } from '../hooks/registry.ts'
 
 const MAX_BODY = 64 * 1024
 const MIN_KEY = 24
-const MAX_ROOMS = 200
+export const MAX_ROOMS = 200
+// The ids this server hands out. Anything else used as one could name a property every object has.
+const SESSION_ID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
 const PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05']
 
 export const INSTRUCTIONS = [
@@ -36,11 +39,20 @@ export const TOOLS = [
   { name: 'leave', description: 'Leave the room; what you took and did not finish is open again.', inputSchema: obj({}) },
 ]
 
-export type Store = { load(roomId: string): RoomState | null; save(roomId: string, state: RoomState): void }
+// sweep forgets every room unused since `before` and returns the ids of the rest.
+export type Store = { load(roomId: string): RoomState | null; save(roomId: string, state: RoomState): void; sweep(before: number): Set<string> }
 
 export const memoryStore = (): Store => {
   const rooms = new Map<string, string>()
-  return { load: id => (rooms.has(id) ? (JSON.parse(rooms.get(id)!) as RoomState) : null), save: (id, state) => void rooms.set(id, JSON.stringify(state)) }
+  const usedAt = (json: string) => Math.max(0, ...Object.values((JSON.parse(json) as RoomState).seats).map(s => s.seenAt))
+  return {
+    load: id => (rooms.has(id) ? (JSON.parse(rooms.get(id)!) as RoomState) : null),
+    save: (id, state) => void rooms.set(id, JSON.stringify(state)),
+    sweep: before => {
+      for (const [id, json] of rooms) if (usedAt(json) < before) rooms.delete(id)
+      return new Set(rooms.keys())
+    },
+  }
 }
 
 // Written through a temp file so a crash mid-write never leaves half a room behind.
@@ -59,6 +71,14 @@ export const fileStore = (dir: string): Store => {
       writeFileSync(tmp, JSON.stringify(state))
       renameSync(tmp, join(dir, `${id}.json`))
     },
+    sweep: before => {
+      const kept = new Set<string>()
+      for (const file of readdirSync(dir).filter(f => f.endsWith('.json'))) {
+        if (statSync(join(dir, file)).mtimeMs < before) rmSync(join(dir, file))
+        else kept.add(file.slice(0, -'.json'.length))
+      }
+      return kept
+    },
   }
 }
 
@@ -66,14 +86,23 @@ const roomIdOf = (key: string) => createHash('sha256').update(key).digest('hex')
 
 type Rpc = { jsonrpc?: string; id?: string | number | null; method?: string; params?: Record<string, unknown> }
 
-export function relay(store: Store, clock: () => number = Date.now) {
+export function relay(store: Store, clock: () => number = Date.now, allowedKeys: readonly string[] = []) {
   const rooms = new Map<string, Room>()
-  const roomFor = (key: string): Room | null => {
+  const allowedRooms = new Set(allowedKeys.map(roomIdOf))
+
+  // Only a join opens a room, so asking about made-up keys fills nothing.
+  const roomFor = (key: string, isJoin: boolean): Room | string => {
     const id = roomIdOf(key)
     const cached = rooms.get(id)
     if (cached) return cached
-    if (rooms.size >= MAX_ROOMS) return null
-    const room = new Room(store.load(id) ?? emptyRoom())
+    const stored = store.load(id)
+    if (!stored && !isJoin) return 'Not joined yet: call join first (name, what you are doing).'
+    if (!stored) {
+      const kept = store.sweep(clock() - ROOM_TTL_MS)
+      for (const open of rooms.keys()) if (!kept.has(open)) rooms.delete(open)
+      if (kept.size >= MAX_ROOMS) return 'This server holds too many rooms.'
+    }
+    const room = new Room(stored ?? emptyRoom())
     rooms.set(id, room)
     return room
   }
@@ -98,13 +127,13 @@ export function relay(store: Store, clock: () => number = Date.now) {
       case 'tools/list':
         return reply({ tools: TOOLS })
       case 'tools/call': {
-        const room = roomFor(key)
         const name = typeof rpc.params?.name === 'string' ? rpc.params.name : ''
         const args = (rpc.params?.arguments ?? {}) as Record<string, unknown>
-        if (!room) return fail(-32000, 'This server holds too many rooms.')
         if (!TOOLS.some(t => t.name === name)) return fail(-32602, `Unknown tool ${name}.`)
         const sessionId = sessionHeader || (typeof args.session === 'string' ? args.session : '')
-        if (!sessionId) return fail(-32602, 'No session: send the Mcp-Session-Id header from initialize.')
+        if (!SESSION_ID.test(sessionId)) return fail(-32602, 'No session: send the Mcp-Session-Id header from initialize.')
+        const room = roomFor(key, name === 'join')
+        if (typeof room === 'string') return fail(-32000, room)
         const text = room.call(sessionId, name, args, clock())
         store.save(roomIdOf(key), room.state)
         return reply({ content: [{ type: 'text', text }] })
@@ -134,13 +163,15 @@ export function relay(store: Store, clock: () => number = Date.now) {
     res.end(body === undefined ? undefined : JSON.stringify(body))
   }
 
-  return createServer(async (req, res) => {
-    const url = new URL(req.url ?? '/', 'http://relay')
-    // One line per request, key masked: enough to see whether a client reached us and what it asked.
-    res.on('finish', () => console.log(`${new Date().toISOString()} ${req.method} ${url.pathname.replace(/^\/r\/[^/]+/, '/r/<key>')} ${res.statusCode} ua=${String(req.headers['user-agent'] ?? '').slice(0, 40)}`))
-    if (url.pathname === '/health') return send(res, 200, { ok: true, rooms: rooms.size })
-    const match = /^\/r\/([A-Za-z0-9_-]+)\/mcp$/.exec(url.pathname)
+  const handle = async (req: IncomingMessage, res: ServerResponse) => {
+    const path = (req.url ?? '/').split('?')[0]!
+    const match = /^\/r\/([A-Za-z0-9_-]+)\/mcp$/.exec(path)
+    // One line per request, and only addresses this server knows are named: a mistyped one can hold the key.
+    const shown = match ? '/r/<key>/mcp' : path === '/health' ? path : '<unknown path>'
+    res.on('finish', () => console.log(`${new Date().toISOString()} ${req.method} ${shown} ${res.statusCode} ua=${String(req.headers['user-agent'] ?? '').slice(0, 40)}`))
+    if (path === '/health') return send(res, 200, { ok: true, rooms: rooms.size })
     if (!match || match[1]!.length < MIN_KEY) return send(res, 404, { error: 'not found' })
+    if (allowedRooms.size && !allowedRooms.has(roomIdOf(match[1]!))) return send(res, 404, { error: 'not found' })
     if (req.method === 'DELETE') return send(res, 200, {})
     if (req.method !== 'POST') return send(res, 405, { error: 'POST only' }, { allow: 'POST, DELETE' })
     const raw = await read(req)
@@ -152,9 +183,19 @@ export function relay(store: Store, clock: () => number = Date.now) {
       return send(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'parse error' } })
     }
     if (Array.isArray(rpc)) return send(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'batches are not supported' } })
+    if (typeof rpc !== 'object' || rpc === null) return send(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'the body must be a JSON-RPC object' } })
     const header = req.headers['mcp-session-id']
     const out = answer(rpc, match[1]!, typeof header === 'string' ? header.slice(0, 80) : undefined)
     send(res, out.status, out.body, out.session ? { 'mcp-session-id': out.session } : {})
+  }
+
+  // One bad request must not take every room down with it.
+  return createServer((req, res) => {
+    handle(req, res).catch((error: unknown) => {
+      console.error(`${new Date().toISOString()} request failed: ${error instanceof Error ? error.stack : String(error)}`)
+      if (!res.headersSent) send(res, 500, { jsonrpc: '2.0', id: null, error: { code: -32603, message: 'internal error' } })
+      else res.destroy()
+    })
   })
 }
 
@@ -163,5 +204,6 @@ if (import.meta.main) {
   const dir = process.env.RELAY_DATA ?? join(process.cwd(), 'relay-data')
   // Loopback unless asked: the room key is the only credential, and the HTTPS proxy runs beside this.
   const host = process.env.HOST ?? '127.0.0.1'
-  relay(fileStore(dir)).listen(port, host, () => console.log(`peer-sessions relay on ${host}:${port}, rooms in ${dir}`))
+  const keys = (process.env.RELAY_KEYS ?? '').split(',').map(k => k.trim()).filter(Boolean)
+  relay(fileStore(dir), Date.now, keys).listen(port, host, () => console.log(`peer-sessions relay on ${host}:${port}, rooms in ${dir}`))
 }
