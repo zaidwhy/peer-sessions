@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 
-import { emptyRoom, MAX_SEATS } from './room.ts'
+import { emptyRoom, MAX_SEATS, MAX_STORED_SEATS } from './room.ts'
 import { fileStore, MAX_ROOMS, memoryStore, relay, TOOLS, type Store } from './server.ts'
 
 const KEY = 'k'.repeat(32)
@@ -264,5 +264,84 @@ test('a full board refuses the next task instead of losing the first; finished o
   }
   const board = await a.call('task', { action: 'list' })
   assert.equal(board.match(/\[open\]/g)?.length, 30)
+  await r.close()
+})
+
+test('a session whose room was lost is told to join again, in a reply and not an error', async () => {
+  let r = await boot()
+  const a = await r.connect()
+  await a.call('join', { name: 'alpha' })
+  await r.close()
+  r = await boot()
+  const out = await r.rpc(`/r/${KEY}/mcp`, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'task', arguments: { action: 'take' } } }, a.session)
+  assert.match(out.json.result.content[0].text, /^Not joined yet/)
+  await r.close()
+})
+
+test('each task runs once, however many one session finishes', async () => {
+  const r = await boot()
+  const worker = await r.connect()
+  await worker.call('join', { name: 'worker' })
+  for (let n = 0; n < 4; n += 1) {
+    const author = await r.connect()
+    await author.call('join', { name: `author${n}` })
+    for (let k = 0; k < 3; k += 1) await author.call('task', { action: 'add', items: Array.from({ length: 10 }, (_, i) => `job ${n}-${k}${i}`) })
+  }
+  const ran = new Set<string>()
+  for (let n = 0; n < 120; n += 1) {
+    const id = /You took (\S+):/.exec(await worker.call('task', { action: 'take' }))![1]!
+    assert.ok(!ran.has(id), `${id} ran twice`)
+    ran.add(id)
+    await worker.call('task', { action: 'done', id, result: 'ok' })
+  }
+  assert.match(await worker.call('task', { action: 'take' }), /Nothing open to take/)
+  await r.close()
+})
+
+test('leaving and joining again does not repeat messages already read', async () => {
+  const r = await boot()
+  const a = await r.connect()
+  const b = await r.connect()
+  await a.call('join', { name: 'alpha' })
+  await b.call('join', { name: 'beta' })
+  await a.call('message', { to: 'beta', text: 'delete the old branch' })
+  assert.match(await b.call('inbox'), /delete the old branch/)
+  await b.call('leave')
+  assert.match(await b.call('peers'), /Not joined yet/)
+  assert.doesNotMatch(await b.call('join', { name: 'beta' }), /delete the old branch/)
+  await r.close()
+})
+
+test('quiet sessions coming back cannot push the room past its live limit', async () => {
+  const clock = { now: 1_000_000_000_000 }
+  const r = await boot(memoryStore(), clock)
+  const first = []
+  for (let n = 0; n < MAX_SEATS; n += 1) {
+    first.push(await r.connect())
+    await first[n]!.call('join', { name: `a${n}` })
+  }
+  clock.now += 30 * MIN
+  for (let n = 0; n < MAX_SEATS; n += 1) await (await r.connect()).call('join', { name: `b${n}` })
+  assert.match(await first[0]!.call('peers'), /Room is full/)
+  assert.match(await first[0]!.call('join', { name: 'back' }), /Room is full/)
+  await r.close()
+})
+
+test('departed sessions make room for new ones, and what they finished stays done', async () => {
+  const clock = { now: 1_000_000_000_000 }
+  const r = await boot(memoryStore(), clock)
+  const author = await r.connect()
+  await author.call('join', { name: 'author' })
+  await author.call('task', { action: 'add', items: ['the first job'] })
+  for (let n = 0; n < MAX_STORED_SEATS + 5; n += 1) {
+    const s = await r.connect()
+    assert.match(await s.call('join', { name: `s${n}` }), /^Joined/)
+    if (n) await author.call('task', { action: 'add', items: [`job ${n}`] })
+    const id = /You took (\S+):/.exec(await s.call('task', { action: 'take' }))![1]!
+    await s.call('task', { action: 'done', id, result: 'ok' })
+    await s.call('leave')
+    clock.now += 1000
+  }
+  assert.doesNotMatch(await author.call('task', { action: 'list' }), /\[open\]/)
   await r.close()
 })

@@ -57,7 +57,10 @@ export type RoomState = { seats: Record<string, Seat>; mail: Mail[]; cursor: Rec
 
 export const emptyRoom = (): RoomState => ({ seats: {}, mail: [], cursor: {}, counter: 0 })
 
+export const NOT_JOINED = 'Not joined yet: call join first (name, what you are doing).'
+
 type Args = Record<string, unknown>
+const FULL = `Room is full (${MAX_SEATS} live sessions). Ask a member to leave.`
 const text = (v: unknown, max: number) => (typeof v === 'string' ? oneLine(v).slice(0, max) : '')
 const short = (id: string) => id.slice(0, 8)
 
@@ -114,8 +117,9 @@ export class Room {
   call(id: string, tool: string, args: Args, now: number): string {
     this.prune(now)
     const seat = this.state.seats[id]
-    if (tool !== 'join' && !seat) return 'Not joined yet: call join first (name, what you are doing).'
-    if (seat) seat.seenAt = now
+    if (tool !== 'join' && (!seat || seat.rec.ended)) return NOT_JOINED
+    if (seat && tool !== 'join' && tool !== 'leave' && !isLive(seat, now) && this.live(now).length >= MAX_SEATS) return FULL
+    if (seat && tool !== 'join') seat.seenAt = now
     const reply = this.dispatch(id, tool, args, now)
     const mail = tool === 'inbox' ? '' : this.unread(id, now)
     const open = tool === 'task' ? 0 : this.openCount(now)
@@ -128,8 +132,10 @@ export class Room {
     for (const [id, seat] of Object.entries(this.state.seats)) {
       if (now - seat.seenAt > (hasWork(seat) ? ROOM_TTL_MS : MAIL_TTL_MS)) delete this.state.seats[id]
     }
-    for (const id of Object.keys(this.state.cursor)) if (!this.state.seats[id]) delete this.state.cursor[id]
     this.state.mail = this.state.mail.filter(m => m.at >= now - MAIL_TTL_MS).slice(-MAX_MAIL)
+    // What a session has read is remembered while any of it is kept, so rejoining does not repeat it.
+    const oldest = this.state.mail[0]?.id ?? Infinity
+    for (const [id, read] of Object.entries(this.state.cursor)) if (!this.state.seats[id] && read < oldest) delete this.state.cursor[id]
   }
 
   private dispatch(id: string, tool: string, args: Args, now: number): string {
@@ -155,18 +161,32 @@ export class Room {
     }
   }
 
-  // The quietest session that left no work behind gives up its place first.
+  // The quietest session with no task or note of its own on the board gives up its place first.
   private hasStoredSeat(now: number): boolean {
     const seats = Object.entries(this.state.seats)
     if (seats.length < MAX_STORED_SEATS) return true
-    const spare = seats.filter(([, s]) => !isLive(s, now) && !hasWork(s)).sort((a, b) => a[1].seenAt - b[1].seenAt)[0]
-    if (spare) delete this.state.seats[spare[0]]
-    return spare !== undefined
+    const isSpare = (s: Seat) => !isLive(s, now) && !(s.rec.tasks ?? []).some(t => t.until >= now) && !(s.rec.notes ?? []).some(n => n.until >= now)
+    const spare = seats.filter(([, s]) => isSpare(s)).sort((a, b) => a[1].seenAt - b[1].seenAt)[0]
+    if (!spare) return false
+    this.handOverFinishes(spare[1])
+    delete this.state.seats[spare[0]]
+    return true
+  }
+
+  // A task reads as done because of a finish in some seat, so the finish moves to the task's author.
+  private handOverFinishes(from: Seat) {
+    for (const done of from.rec.finished ?? []) {
+      const author = Object.values(this.state.seats).find(s => (s.rec.tasks ?? []).some(t => t.id === done.task))
+      if (!author) continue
+      const moved = { ...done, result: `${from.name}: ${done.result}`.slice(0, MAX_RESULT_CHARS) }
+      author.rec = { ...author.rec, finished: [...(author.rec.finished ?? []), moved].sort((a, b) => a.at - b.at) }
+    }
   }
 
   private join(id: string, args: Args, now: number): string {
     const known = this.state.seats[id]
-    if (!known && (this.live(now).length >= MAX_SEATS || !this.hasStoredSeat(now))) return `Room is full (${MAX_SEATS} live sessions, ${MAX_STORED_SEATS} remembered). Ask a member to leave.`
+    if (!(known && isLive(known, now)) && this.live(now).length >= MAX_SEATS) return FULL
+    if (!known && !this.hasStoredSeat(now)) return `This room remembers ${MAX_STORED_SEATS} sessions with open tasks or notes, its limit. Use a new room key.`
     const surface = text(args.surface, MAX_SURFACE) || 'unknown'
     const name = text(args.name, MAX_NAME) || `${surface}-${short(id).slice(0, 4)}`
     const clash = Object.values(this.state.seats).find(s => s.rec.id !== id && isLive(s, now) && s.name.toLowerCase() === name.toLowerCase())

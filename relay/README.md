@@ -25,10 +25,10 @@ Node 24 (tested on 24.17; it runs the TypeScript directly, no build step):
 
 ```
 node relay/server.ts                 # 127.0.0.1:8787, rooms in ./relay-data (override with HOST, PORT, RELAY_DATA, RELAY_KEYS)
-node --test relay/roundtrip.ts       # 16 tests against a real server on a free port
+node --test relay/roundtrip.ts       # 21 tests against a real server on a free port
 ```
 
-Make a room key: `node -e "console.log(require('crypto').randomBytes(24).toString('base64url'))"`. The server is plain HTTP and listens on this machine only; set `HOST=0.0.0.0` in a container. Before it is reachable from outside, set `RELAY_KEYS` to your room keys, comma separated: without it anyone who finds the server can open rooms of their own, up to the limit. Put it behind HTTPS (a reverse proxy, a tunnel such as `cloudflared tunnel --url http://localhost:8787`, or any host that terminates TLS) before connecting anything from the web.
+Make a room key: `node -e "console.log(require('crypto').randomBytes(24).toString('base64url'))"`. The server is plain HTTP and listens on this machine only; set `HOST=0.0.0.0` in a container. Before it is reachable from outside, set `RELAY_KEYS` to your room keys, comma separated: without it anyone who finds the server can open rooms of their own, up to the limit. The start line says which of the two is in force. Put it behind HTTPS (a reverse proxy, a tunnel such as `cloudflared tunnel --url http://localhost:8787`, or any host that terminates TLS) before connecting anything from the web.
 
 ## Connect
 

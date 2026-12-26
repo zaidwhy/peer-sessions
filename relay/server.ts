@@ -8,11 +8,12 @@ import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, wri
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { join } from 'node:path'
 
-import { ROOM_TTL_MS, Room, emptyRoom, type RoomState } from './room.ts'
+import { NOT_JOINED, ROOM_TTL_MS, Room, emptyRoom, type RoomState } from './room.ts'
 import { MAX_RESULT_CHARS, MAX_GOAL_CHARS, MAX_TASK_TEXT, MAX_TASKS_PER_ADD, MAX_NOTE_TEXT } from '../hooks/registry.ts'
 
 const MAX_BODY = 64 * 1024
 const MIN_KEY = 24
+const ROOM_KEY = new RegExp(`^[A-Za-z0-9_-]{${MIN_KEY},}$`)
 export const MAX_ROOMS = 200
 // The ids this server hands out. Anything else used as one could name a property every object has.
 const SESSION_ID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
@@ -91,16 +92,16 @@ export function relay(store: Store, clock: () => number = Date.now, allowedKeys:
   const allowedRooms = new Set(allowedKeys.map(roomIdOf))
 
   // Only a join opens a room, so asking about made-up keys fills nothing.
-  const roomFor = (key: string, isJoin: boolean): Room | string => {
+  const roomFor = (key: string, isJoin: boolean): Room | 'unknown' | 'no space' => {
     const id = roomIdOf(key)
     const cached = rooms.get(id)
     if (cached) return cached
     const stored = store.load(id)
-    if (!stored && !isJoin) return 'Not joined yet: call join first (name, what you are doing).'
+    if (!stored && !isJoin) return 'unknown'
     if (!stored) {
       const kept = store.sweep(clock() - ROOM_TTL_MS)
       for (const open of rooms.keys()) if (!kept.has(open)) rooms.delete(open)
-      if (kept.size >= MAX_ROOMS) return 'This server holds too many rooms.'
+      if (kept.size >= MAX_ROOMS) return 'no space'
     }
     const room = new Room(stored ?? emptyRoom())
     rooms.set(id, room)
@@ -133,7 +134,9 @@ export function relay(store: Store, clock: () => number = Date.now, allowedKeys:
         const sessionId = sessionHeader || (typeof args.session === 'string' ? args.session : '')
         if (!SESSION_ID.test(sessionId)) return fail(-32602, 'No session: send the Mcp-Session-Id header from initialize.')
         const room = roomFor(key, name === 'join')
-        if (typeof room === 'string') return fail(-32000, room)
+        if (room === 'no space') return fail(-32000, 'This server holds too many rooms.')
+        // The same reply a known room gives, so a session whose room was lost knows to join again.
+        if (room === 'unknown') return reply({ content: [{ type: 'text', text: NOT_JOINED }] })
         const text = room.call(sessionId, name, args, clock())
         store.save(roomIdOf(key), room.state)
         return reply({ content: [{ type: 'text', text }] })
@@ -205,5 +208,9 @@ if (import.meta.main) {
   // Loopback unless asked: the room key is the only credential, and the HTTPS proxy runs beside this.
   const host = process.env.HOST ?? '127.0.0.1'
   const keys = (process.env.RELAY_KEYS ?? '').split(',').map(k => k.trim()).filter(Boolean)
-  relay(fileStore(dir), Date.now, keys).listen(port, host, () => console.log(`peer-sessions relay on ${host}:${port}, rooms in ${dir}`))
+  if (keys.some(k => !ROOM_KEY.test(k))) {
+    console.error(`RELAY_KEYS: every key needs ${MIN_KEY} or more letters, digits, - or _`)
+    process.exit(2)
+  }
+  relay(fileStore(dir), Date.now, keys).listen(port, host, () => console.log(`peer-sessions relay on ${host}:${port}, rooms in ${dir}, ${keys.length ? `${keys.length} allowed key(s)` : 'any key opens a room (RELAY_KEYS limits it)'}`))
 }

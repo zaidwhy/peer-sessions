@@ -1067,7 +1067,7 @@ test('a record too big for readers is written without its oldest edits, and stil
 test('a finished task stays done after many more finishes, and frees its take', () => {
   let record = takeTask(newRecord('aaaaaaaa', 'C:/work/app', 1), 'first', 1)
   record = finishTask(record, 'first', 'the first result', 1)
-  for (let n = 0; n < 60; n += 1) record = finishTask(record, `later${n}`, 'ok', 2)
+  for (let n = 0; n < 300; n += 1) record = finishTask(record, `later${n}`, 'ok', 2)
   expect(record.finished?.[0]?.task).toBe('first')
   expect(record.takes).toEqual([])
 })
@@ -1084,4 +1084,22 @@ test('a session with 30 unfinished tasks is refused another, and keeps the first
   await $.tool.call({ tool: TASK, action: 'done', id: first, result: 'done' })
   expect(JSON.stringify(await $.tool.call({ tool: TASK, action: 'add', items: ['one\nmore'] }))).toContain('Added 1 task')
   expect(w.ownRecord().tasks.at(-1).text).toBe('one more')
+})
+
+test('a session at every limit, in a script of three bytes a letter, still fits', () => {
+  const words = (length: number) => '\u0915'.repeat(length)
+  const each = <T,>(count: number, make: (n: number) => T) => Array.from({ length: count }, (_, n) => make(n))
+  let record: SessionRecord = {
+    ...newRecord('aaaaaaaa', 'C:/work/app', 1),
+    tasks: each(30, n => ({ id: `t${n}`, goal: words(80), text: words(300), at: 1, until: 2, scope: 's' })),
+    notes: each(10, n => ({ id: `n${n}`, text: words(400), at: 1, until: 2, scope: 's' })),
+    claims: each(20, n => ({ resource: `${n}${words(100)}`, note: words(200), at: 1 })),
+    outbox: each(5, n => ({ id: `m${n}`, to: 'all', text: words(100), at: 1 })),
+  }
+  for (let n = 0; n < 100; n += 1) record = finishTask(record, `f${n}`, words(400), 2)
+  const text = recordText(record)
+  expect(new TextEncoder().encode(text).length).toBeLessThanOrEqual(MAX_RECORD_BYTES)
+  const read = parseRecord(text)
+  expect(read?.tasks).toHaveLength(30)
+  expect(read?.claims).toHaveLength(20)
 })

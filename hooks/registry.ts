@@ -48,9 +48,9 @@ export type TaskTake = { task: string; at: number }
 export type TaskDone = { task: string; at: number; result: string }
 export const TASK_TTL_MS = 7 * 24 * 60 * 60_000
 export const MAX_TASKS = 30
-// A finish that is forgotten reopens its task, so far more finishes are kept than tasks;
-// only the newest MAX_TASKS keep their whole result.
-export const MAX_FINISHED = 100
+// A finish that is forgotten reopens its task, so every finish is kept as long as a task can last;
+// only the newest MAX_TASKS keep their whole result, and the oldest keep none.
+const SHORT_RESULTS = 100
 const OLD_RESULT_CHARS = 60
 export const MAX_TASK_TEXT = 300
 export const MAX_GOAL_CHARS = 80
@@ -127,8 +127,11 @@ export const recordText = (record: SessionRecord): string => {
     const files = Object.entries(kept.touched).sort((a, b) => b[1] - a[1])
     if (files.length > 0) kept = { ...kept, touched: Object.fromEntries(files.slice(0, Math.floor(files.length / 2))) }
     else if (kept.seen?.length) kept = { ...kept, seen: [] }
-    else if (kept.outbox?.length) kept = { ...kept, outbox: kept.outbox.slice(1) }
     else if (kept.finished?.some(d => d.result)) kept = { ...kept, finished: kept.finished.map(d => ({ ...d, result: '' })) }
+    else if (kept.claims?.some(c => c.note)) kept = { ...kept, claims: kept.claims.map(c => ({ ...c, note: '' })) }
+    else if (kept.outbox?.length) kept = { ...kept, outbox: kept.outbox.slice(1) }
+    else if (kept.finished?.length) kept = { ...kept, finished: kept.finished.slice(Math.ceil(kept.finished.length / 2)) }
+    else if (kept.notes?.length) kept = { ...kept, notes: kept.notes.slice(0, -1) }
     else break
     text = JSON.stringify(kept)
   }
@@ -566,11 +569,15 @@ export const dropTake = (record: SessionRecord, taskId: string): SessionRecord =
 
 export const finishTask = (record: SessionRecord, taskId: string, result: string, now: number): SessionRecord => {
   const earlier = (record.finished ?? []).filter(d => d.task !== taskId && d.at >= now - TASK_TTL_MS)
-  const finished = [...earlier, { task: taskId, at: now, result: oneLine(result).slice(0, MAX_RESULT_CHARS) }].slice(-MAX_FINISHED)
+  const finished = [...earlier, { task: taskId, at: now, result: oneLine(result).slice(0, MAX_RESULT_CHARS) }]
+  const keptOf = (i: number) => {
+    const newer = finished.length - 1 - i
+    return newer < MAX_TASKS ? MAX_RESULT_CHARS : newer < SHORT_RESULTS ? OLD_RESULT_CHARS : 0
+  }
   return {
     ...record,
     takes: (record.takes ?? []).filter(t => t.task !== taskId),
-    finished: finished.map((d, i) => (i < finished.length - MAX_TASKS ? { ...d, result: d.result.slice(0, OLD_RESULT_CHARS) } : d)),
+    finished: finished.map((d, i) => ({ ...d, result: d.result.slice(0, keptOf(i)) })),
   }
 }
 
